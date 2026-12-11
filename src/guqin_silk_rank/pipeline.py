@@ -11,7 +11,14 @@ from typing import Any, Sequence
 
 from guqin_silk_rank.acoustic_diff.contracts import FiveStateParityReport, RankingDiffReport
 from guqin_silk_rank.acoustic_diff.service import AcousticReconciler
-from guqin_silk_rank.luthier_store.contracts import CraftRuleRecord, LedgerSnapshot, RetractionResult
+from guqin_silk_rank.luthier_store.contracts import (
+    CraftRuleRecord,
+    LedgerSnapshot,
+    OptimisticLockError,
+    ReplayBatchInput,
+    ReplayBatchOutcome,
+    RetractionResult,
+)
 from guqin_silk_rank.luthier_store.service import LuthierLedgerStore
 from guqin_silk_rank.overtone_fold.service import OvertoneFolderService
 from guqin_silk_rank.paulownia_in.contracts import LacquerWindowSpec, SoundboardCandidate
@@ -111,6 +118,27 @@ class PipelineRunReport:
     weights: RankerWeights
 
 
+@dataclass(frozen=True)
+class _BatchComputation:
+    """Pure, side-effect-free result of processing one logical batch."""
+
+    craft_version: str
+    primary_bench: str
+    record_count: int
+    active_count: int
+    quarantined_count: int
+    heritage_preserved_count: int
+    fold_digest: str
+    active_weight: Any
+    weights_before: RankerWeights
+    weights_after: RankerWeights
+    advanced: bool
+    ranked: tuple[RankedSilkCandidate, ...]
+    reconciliation: RankingDiffReport
+    window_json: str | None
+    raw_records_json: str
+
+
 class GuqinSilkPipeline:
     """Coordinates ingestion, scaling, shielding, folding, ranking, ledger, and reconciliation."""
 
@@ -149,12 +177,64 @@ class GuqinSilkPipeline:
     def register_rule(self, craft_version: str, description: str, bounds_version: str | None = None, active: bool = True) -> CraftRuleRecord:
         return self._store.register_craft_rule(craft_version, description, bounds_version or self._bounds.bounds_version, active)
 
-    def retract_bench(self, bench_id: str, craft_version: str, reason: str, rollback_to_revision: int | None = None) -> RetractionResult:
-        return self._store.retract_bench_shard(bench_id, craft_version, reason, rollback_to_revision)
-
     def store_snapshot(self, limit: int = 25) -> LedgerSnapshot:
         return self._store.snapshot(limit=limit)
 
+    def leaderboard(self, craft_version: str, limit: int | None = None):
+        return self._store.get_leaderboard(craft_version, limit)
+
+    # ------------------------------------------------------------- pure compute
+    def _process_batch(
+        self,
+        raw_records: Sequence[dict[str, Any]],
+        craft_version: str,
+        micro_batch_size: int,
+        window: LacquerWindowSpec | None,
+        weights_before: RankerWeights,
+        window_json: str | None,
+    ) -> _BatchComputation:
+        """Run stages 1..6 deterministically against explicit starting weights. No I/O."""
+        parsed = [parse_candidate_record(item) for item in raw_records]
+        ingested = self._ingest.ingest(parsed, window=window, expected_craft_version=craft_version)
+        profile = self._scaler.fit(ingested.active_records, craft_version=craft_version)
+        shielded = self._shield.adjudicate(self._scaler.transform(ingested.active_records, profile))
+        folded = self._folder.fold_micro_batches(shielded.items, max(1, micro_batch_size), craft_version)
+
+        mb_sz = max(1, micro_batch_size)
+        ranker = TimbreRankerService(craft_version, hyperparams=self._hyperparams)
+        for i in range(0, len(shielded.items), mb_sz):
+            ranker.accumulate_micro_batch(shielded.items[i : i + mb_sz], weights_before)
+        step = ranker.apply_accumulated_step(weights_before, folded_state=folded)
+
+        ref_ranker = TimbreRankerService(craft_version, hyperparams=self._hyperparams)
+        ref_ranker.accumulate_micro_batch(shielded.items, weights_before)
+        ref_step = ref_ranker.apply_accumulated_step(weights_before, folded_state=folded)
+        ranked_mb = ranker.score_and_rank(shielded.items, step.weights_after)
+        diff = self._reconciler.reconcile_rankings(
+            ref_ranker.score_and_rank(shielded.items, ref_step.weights_after), ranked_mb
+        )
+
+        benches = sorted(ingested.stats.bench_counts)
+        primary_bench = benches[0] if len(benches) == 1 else (",".join(benches) if benches else "none")
+        advanced = step.weights_after.revision > weights_before.revision
+        return _BatchComputation(
+            craft_version, primary_bench, ingested.stats.total_received,
+            ingested.stats.active_count, shielded.summary.quarantined_count,
+            shielded.summary.heritage_preserved_count, folded.digest_sha256,
+            folded.total_weight, weights_before, step.weights_after, advanced,
+            ranked_mb, diff, window_json,
+            json.dumps(list(raw_records), ensure_ascii=False),
+        )
+
+    @staticmethod
+    def _ranked_to_rows(ranked: Sequence[RankedSilkCandidate]) -> tuple[tuple, ...]:
+        return tuple(
+            (r.instrument_id, r.string_slot, r.candidate_gauge_id, r.bench_id,
+             r.lacquer_epoch_ms, r.score, r.rank)
+            for r in ranked
+        )
+
+    # ------------------------------------------------------------------- commit
     def run_batch(
         self,
         batch_id: str,
@@ -164,49 +244,155 @@ class GuqinSilkPipeline:
         window: LacquerWindowSpec | None = None,
         payload_digest: str | None = None,
         expected_revision: int | None = None,
+        raw_records: Sequence[dict[str, Any]] | None = None,
     ) -> PipelineRunReport:
-        """Execute full seven-stage ranking workflow with idempotent ledger commit."""
-        ingested = self._ingest.ingest(candidates, window=window, expected_craft_version=craft_version)
-        profile = self._scaler.fit(ingested.active_records, craft_version=craft_version)
-        shielded = self._shield.adjudicate(self._scaler.transform(ingested.active_records, profile))
-        folded = self._folder.fold_micro_batches(shielded.items, max(1, micro_batch_size), craft_version)
+        """Execute the seven-stage workflow and commit receipt/event/checkpoint atomically."""
+        if raw_records is None:
+            raw_records = [self._candidate_to_dict(c) for c in candidates]
+        digest = payload_digest or hashlib.sha256(
+            f"{batch_id}|{craft_version}|{len(raw_records)}".encode()
+        ).hexdigest()
+        window_json = None if window is None else json.dumps(
+            {"start_ms": window.start_ms, "end_ms": window.end_ms}, separators=(",", ":")
+        )
+
+        # Replay path: identical batch_id + digest returns the stored result untouched;
+        # a retracted batch_id can never produce another success receipt.
+        existing = self._store.peek_receipt(batch_id)
+        if existing is not None:
+            if existing.status == "RETRACTED":
+                from guqin_silk_rank.luthier_store.contracts import RetractedBatchReplayError
+
+                raise RetractedBatchReplayError(
+                    f"Batch '{batch_id}' was retracted; resubmit corrected data under a new batch_id"
+                )
+            if existing.payload_digest != digest:
+                from guqin_silk_rank.luthier_store.contracts import IdempotencyConflictError
+
+                raise IdempotencyConflictError(
+                    f"Batch '{batch_id}' digest conflict: '{existing.payload_digest}' != '{digest}'"
+                )
+            latest = self._store.get_latest_checkpoint(craft_version)
+            final_w = latest.weights if latest is not None else RankerWeights.initial(craft_version)
+            return PipelineRunReport(
+                batch_id, craft_version, True, existing.fold_digest,
+                existing.record_count, 0, 0, 0,
+                final_w.revision, final_w.revision, (),
+                _empty_reconciliation(), final_w,
+            )
 
         ckpt = self._store.get_latest_checkpoint(craft_version)
         curr_w = ckpt.weights if ckpt is not None else RankerWeights.initial(craft_version)
         exp_rev = curr_w.revision if expected_revision is None else expected_revision
-        digest = payload_digest or hashlib.sha256(f"{batch_id}|{craft_version}|{folded.digest_sha256}|{len(candidates)}".encode()).hexdigest()
-        benches = sorted(ingested.stats.bench_counts)
-        primary_bench = benches[0] if len(benches) == 1 else (",".join(benches) if benches else "none")
 
-        mb_sz = max(1, micro_batch_size)
-        ranker = TimbreRankerService(craft_version, hyperparams=self._hyperparams)
-        for i in range(0, len(shielded.items), mb_sz):
-            ranker.accumulate_micro_batch(shielded.items[i : i + mb_sz], curr_w)
-        step = ranker.apply_accumulated_step(curr_w, folded_state=folded)
+        # A concurrent bench retraction rebuilds checkpoints and may move the head
+        # revision while this request waited on the write lock. Re-read the head and
+        # re-process against the new baseline so healthy batches still land during a
+        # correction; an explicit caller-supplied expected_revision is never retried.
+        for attempt in range(4):
+            comp = self._process_batch(raw_records, craft_version, micro_batch_size, window, curr_w, window_json)
+            try:
+                commit = self._store.commit_batch_atomically(
+                    batch_id=batch_id,
+                    craft_version=craft_version,
+                    bench_id=comp.primary_bench,
+                    payload_digest=digest,
+                    record_count=comp.record_count,
+                    active_weight=comp.active_weight,
+                    fold_digest=comp.fold_digest,
+                    expected_revision=exp_rev,
+                    weights_after=comp.weights_after if comp.advanced else None,
+                    micro_batch_size=max(1, micro_batch_size),
+                    window_json=window_json,
+                    raw_records_json=comp.raw_records_json,
+                    ranked_rows=self._ranked_to_rows(comp.ranked),
+                )
+                break
+            except OptimisticLockError:
+                if expected_revision is not None or attempt == 3:
+                    raise
+                refreshed = self._store.get_latest_checkpoint(craft_version)
+                curr_w = refreshed.weights if refreshed is not None else RankerWeights.initial(craft_version)
+                exp_rev = curr_w.revision
 
-        ref_ranker = TimbreRankerService(craft_version, hyperparams=self._hyperparams)
-        ref_ranker.accumulate_micro_batch(shielded.items, curr_w)
-        ref_step = ref_ranker.apply_accumulated_step(curr_w, folded_state=folded)
-        ranked_mb = ranker.score_and_rank(shielded.items, step.weights_after)
-        diff = self._reconciler.reconcile_rankings(ref_ranker.score_and_rank(shielded.items, ref_step.weights_after), ranked_mb)
-
-        commit = self._store.commit_batch_receipt(
-            batch_id, craft_version, primary_bench, digest, ingested.stats.total_received,
-            folded.total_weight, folded.digest_sha256, step.weights_after.revision,
-        )
-        final_w = curr_w
-        if not commit.replayed and step.weights_after.revision > curr_w.revision:
-            self._store.save_checkpoint(step.weights_after, exp_rev, folded.digest_sha256)
-            final_w = step.weights_after
-        elif commit.replayed:
-            reloaded = self._store.get_latest_checkpoint(craft_version)
-            final_w = reloaded.weights if reloaded is not None else curr_w
-
+        final_rev = commit.receipt.checkpoint_revision
+        latest = self._store.get_latest_checkpoint(craft_version)
+        final_w = latest.weights if latest is not None else curr_w
+        assert final_w.revision == final_rev or not comp.advanced
         return PipelineRunReport(
-            batch_id, craft_version, commit.replayed, folded.digest_sha256,
-            ingested.stats.active_count, ingested.stats.total_received - ingested.stats.active_count,
-            shielded.summary.quarantined_count, shielded.summary.heritage_preserved_count,
-            curr_w.revision, final_w.revision, ranked_mb, diff, final_w,
+            batch_id, craft_version, commit.replayed, comp.fold_digest,
+            comp.active_count, comp.record_count - comp.active_count,
+            comp.quarantined_count, comp.heritage_preserved_count,
+            curr_w.revision, final_w.revision, comp.ranked, comp.reconciliation, final_w,
+        )
+
+    @staticmethod
+    def _candidate_to_dict(c: SoundboardCandidate) -> dict[str, Any]:
+        return {
+            "instrument_id": c.instrument_id,
+            "bench_id": c.bench_id,
+            "craft_version": c.craft_version,
+            "string_slot": c.string_slot,
+            "candidate_gauge_id": c.candidate_gauge_id,
+            "lacquer_epoch_ms": c.lacquer_epoch_ms,
+            "panel_thickness_mm": c.panel_thickness_mm,
+            "arch_camber_mm": c.arch_camber_mm,
+            "cavity_volume_cc": c.cavity_volume_cc,
+            "silk_strands": c.silk_strands,
+            "twist_turns_per_m": c.twist_turns_per_m,
+            "silk_tension_n": c.silk_tension_n,
+            "humidity_rh_pct": c.humidity_rh_pct,
+            "overtone_q_factor": c.overtone_q_factor,
+            "sustain_sec": c.sustain_sec,
+            "pickup_accel_g": c.pickup_accel_g,
+            "wood_grade": c.wood_grade,
+            "wood_age_years": c.wood_age_years,
+            "panel_crack_flag": c.panel_crack_flag,
+            "is_padding": c.is_padding,
+            "target_relevance": c.target_relevance,
+            "metadata": dict(c.metadata),
+        }
+
+    # ------------------------------------------------------------- replay rebuild
+    def replay_events(self, inputs: Sequence[ReplayBatchInput]) -> list[ReplayBatchOutcome]:
+        """Deterministically re-process surviving stored events in commit order.
+
+        Used as the rebuild callback after bench retraction. Holds only one
+        batch's data plus the running weights, so peak memory is bounded by a
+        single full-rerun of the same surviving scale.
+        """
+        outcomes: list[ReplayBatchOutcome] = []
+        current: RankerWeights | None = None
+        for inp in inputs:
+            if current is None or current.craft_version != inp.craft_version:
+                current = RankerWeights.initial(inp.craft_version)
+            window = None
+            if inp.window_json is not None:
+                win_raw = json.loads(inp.window_json)
+                window = LacquerWindowSpec(int(win_raw["start_ms"]), int(win_raw["end_ms"]))
+            comp = self._process_batch(
+                inp.raw_records, inp.craft_version, inp.micro_batch_size, window, current, inp.window_json
+            )
+            next_w = comp.weights_after if comp.advanced else current
+            outcomes.append(
+                ReplayBatchOutcome(
+                    seq=inp.seq,
+                    batch_id=inp.batch_id,
+                    fold_digest=comp.fold_digest,
+                    active_weight=comp.active_weight,
+                    checkpoint_revision=next_w.revision,
+                    weights=next_w,
+                    advanced_revision=comp.advanced,
+                    ranked_rows=self._ranked_to_rows(comp.ranked),
+                )
+            )
+            current = next_w
+        return outcomes
+
+    def retract_bench(self, bench_id: str, craft_version: str, reason: str) -> RetractionResult:
+        """Retract a faulty bench and rebuild weights/leaderboard as if it never arrived."""
+        return self._store.retract_bench_shard(
+            bench_id, craft_version, reason, replay_callback=self.replay_events
         )
 
     def run_five_state_audit(
@@ -239,5 +425,13 @@ class GuqinSilkPipeline:
                 raise ValueError("Field 'window' must be a JSON object")
             window = LacquerWindowSpec(int(win_raw["start_ms"]), int(win_raw["end_ms"]))
         exp_rev = None if payload.get("expected_revision") is None else int(payload["expected_revision"])
-        parsed = [parse_candidate_record(item) for item in raw_records]
-        return self.run_batch(batch_id, parsed, craft_version, mb_size, window, compute_payload_digest(raw_records, craft_version), exp_rev)
+        return self.run_batch(
+            batch_id, (), craft_version, mb_size, window,
+            compute_payload_digest(raw_records, craft_version), exp_rev, raw_records=raw_records,
+        )
+
+
+def _empty_reconciliation() -> RankingDiffReport:
+    from decimal import Decimal
+
+    return RankingDiffReport(True, 0, 0, 1.0, 1.0, Decimal("0"), (), Decimal("1e-12"))

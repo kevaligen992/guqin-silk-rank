@@ -79,8 +79,40 @@ def run_bench_command(instruments: int, batch_size: int) -> dict[str, object]:
     }
 
 
+def _build_bench_payloads(seed: int) -> dict[str, list[dict]]:
+    """Build disjoint good / faulty / mixed / late-good batches sharing a fault bench.
+
+    Instrument ids are namespaced per batch so canonical keys never collide
+    across batches even when reusing the same synthetic seed space. Only the
+    faulty single-bench batch and the fault-bench slice of the mixed batch use
+    the fault bench ``yangzhou_north``.
+    """
+    from .pipeline import GuqinSilkPipeline
+
+    def _rows(n: int, sub_seed: int, prefix: str, bench: str) -> list[dict]:
+        out: list[dict] = []
+        for c in build_synthetic_workshop_candidates(n, "tang_v2026_04", seed=sub_seed):
+            row = GuqinSilkPipeline._candidate_to_dict(c)
+            row["instrument_id"] = f"{prefix}_{row['instrument_id']}"
+            row["bench_id"] = bench
+            out.append(row)
+        return out
+
+    payloads: dict[str, list[dict]] = {
+        # Mixed batch: one slice from the fault bench, one healthy slice.
+        "mixed": (
+            _rows(2, seed, "mixfault", "yangzhou_north")
+            + _rows(2, seed + 1, "mixgood", "hangzhou_west")
+        ),
+        "faulty": _rows(4, seed + 100, "fault", "yangzhou_north"),
+        "good": _rows(5, seed + 300, "good", "hangzhou_west"),
+        "late_good": _rows(3, seed + 200, "late", "nanjing_south"),
+    }
+    return payloads
+
+
 def run_fault_replay_command() -> dict[str, object]:
-    """Replay workshop failure drills: large-offset folding, version switch, idempotency, lock."""
+    """Replay workshop failure drills: offsets, version switch, idempotency, lock, retraction."""
     base = Decimal("1000000000")
     series = [(base + Decimal(str(i)) * Decimal("0.001"), Decimal("1")) for i in range(1, 21)]
     full_m = reduce_shifted_series("offset_tension", series)
@@ -105,7 +137,7 @@ def run_fault_replay_command() -> dict[str, object]:
     with GuqinSilkPipeline(db_path=":memory:") as pipe:
         r1 = pipe.run_batch("fault_batch_a", cands, "tang_v2026_04", micro_batch_size=4)
         r1_retry = pipe.run_batch("fault_batch_a", cands, "tang_v2026_04", micro_batch_size=4)
-        idemp_blocked = lock_blocked = False
+        idemp_blocked = lock_blocked = orphan_blocked = False
         try:
             pipe.run_batch("fault_batch_a", cands[:4], "tang_v2026_04", micro_batch_size=2, payload_digest="tampered")
         except IdempotencyConflictError:
@@ -114,9 +146,73 @@ def run_fault_replay_command() -> dict[str, object]:
             pipe.store.save_checkpoint(RankerWeights.initial("tang_v2026_04"), expected_revision=0, fold_digest="stale")
         except OptimisticLockError:
             lock_blocked = True
-        retract = pipe.retract_bench(r1.ranked[0].bench_id, "tang_v2026_04", "moisture_sensor_drift_retract", rollback_to_revision=0)
 
-    passed = all([offset_err <= Decimal("1e-24"), conflict_blocked, discarded == 1 and zeroed, r1_retry.replayed, idemp_blocked, lock_blocked, retract.rolled_back_to_revision == 0])
+        # Version-conflict commit must leave neither receipt nor checkpoint behind.
+        before_receipts = len(pipe.store_snapshot().recent_receipts)
+        before_rev = pipe.store.get_latest_checkpoint("tang_v2026_04").weights.revision
+        try:
+            pipe.run_batch(
+                "fault_stale_rev", cands[:4], "tang_v2026_04", micro_batch_size=2,
+                expected_revision=before_rev - 1,
+            )
+        except OptimisticLockError:
+            orphan_blocked = True
+        after_receipts = len(pipe.store_snapshot().recent_receipts)
+        after_rev = pipe.store.get_latest_checkpoint("tang_v2026_04").weights.revision
+        no_orphan_receipt = orphan_blocked and before_receipts == after_receipts and before_rev == after_rev
+
+        # Retraction drill in a clean ledger so only the four drill batches exist.
+        payloads = _build_bench_payloads(seed=21)
+        with GuqinSilkPipeline(db_path=":memory:") as drill:
+            drill.run_batch("fr_good", (), "tang_v2026_04", micro_batch_size=4,
+                            raw_records=payloads["good"])
+            drill.run_batch("fr_faulty", (), "tang_v2026_04", micro_batch_size=4,
+                            raw_records=payloads["faulty"])
+            drill.run_batch("fr_mixed", (), "tang_v2026_04", micro_batch_size=4,
+                            raw_records=payloads["mixed"])
+            drill.run_batch("fr_late_good", (), "tang_v2026_04", micro_batch_size=4,
+                            raw_records=payloads["late_good"])
+
+            retract = drill.retract_bench("yangzhou_north", "tang_v2026_04", "sensor_drift_correction")
+            post_board = {(e.instrument_id, e.string_slot, e.candidate_gauge_id, e.bench_id): e.score
+                          for e in drill.leaderboard("tang_v2026_04")}
+
+            # Reference: fresh pipeline that never received any yangzhou_north record,
+            # replaying the surviving batches in the exact same commit order.
+            mixed_survivors = [r for r in payloads["mixed"] if r["bench_id"] != "yangzhou_north"]
+            with GuqinSilkPipeline(db_path=":memory:") as ref:
+                ref.run_batch("r1", (), "tang_v2026_04", micro_batch_size=4, raw_records=payloads["good"])
+                ref.run_batch("r2", (), "tang_v2026_04", micro_batch_size=4, raw_records=mixed_survivors)
+                ref.run_batch("r3", (), "tang_v2026_04", micro_batch_size=4,
+                              raw_records=payloads["late_good"])
+                ref_weights = ref.store.get_latest_checkpoint("tang_v2026_04").weights
+                ref_board = {(e.instrument_id, e.string_slot, e.candidate_gauge_id, e.bench_id): e.score
+                             for e in ref.leaderboard("tang_v2026_04")}
+
+            rebuilt = drill.store.get_latest_checkpoint("tang_v2026_04").weights
+            as_if_match = (
+                rebuilt.weights == ref_weights.weights
+                and rebuilt.bias == ref_weights.bias
+                and post_board == ref_board
+            )
+            no_fault_rows = all(key[3] != "yangzhou_north" for key in post_board)
+            late_good_kept = any(key[3] == "nanjing_south" for key in post_board)
+
+            # A retracted batch_id cannot create a new success receipt on resubmission.
+            replay_blocked = False
+            try:
+                drill.run_batch("fr_faulty", (), "tang_v2026_04", micro_batch_size=4,
+                                raw_records=payloads["faulty"])
+            except RuntimeError:
+                replay_blocked = True
+
+    passed = all([
+        offset_err <= Decimal("1e-24"), conflict_blocked, discarded == 1 and zeroed,
+        r1_retry.replayed, idemp_blocked, lock_blocked, no_orphan_receipt,
+        retract.retracted_batch_ids == ("fr_faulty",),
+        retract.partially_filtered_batch_ids == ("fr_mixed",),
+        as_if_match, no_fault_rows, late_good_kept, replay_blocked,
+    ])
     return {
         "mode": "fault-replay",
         "all_drills_passed": passed,
@@ -128,7 +224,15 @@ def run_fault_replay_command() -> dict[str, object]:
             "idempotent_replay_detected": r1_retry.replayed,
             "idempotency_digest_conflict_blocked": idemp_blocked,
             "optimistic_lock_conflict_blocked": lock_blocked,
-            "late_bench_rollback_revision": retract.rolled_back_to_revision,
+            "version_conflict_leaves_no_orphan_receipt": no_orphan_receipt,
+            "retracted_batch_ids": list(retract.retracted_batch_ids),
+            "partially_filtered_batch_ids": list(retract.partially_filtered_batch_ids),
+            "rebuilt_revision": retract.rebuilt_revision,
+            "replayed_event_count": retract.replayed_event_count,
+            "rebuilt_weights_match_never_received_rerun": as_if_match,
+            "leaderboard_purged_of_faulty_bench": no_fault_rows,
+            "later_good_data_retained": late_good_kept,
+            "retracted_batch_resubmit_blocked": replay_blocked,
         },
     }
 

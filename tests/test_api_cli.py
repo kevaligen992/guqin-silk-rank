@@ -137,6 +137,12 @@ class TestApiAndCli(unittest.TestCase):
         self.assertEqual(rule_body["craft_version"], "song_v2026_05")
 
         _http_json(f"{self._base}/guqin/strings/rank", "POST", self._sample_rank_request("api_batch_ret"))
+        st_board, board_before = _http_json(
+            f"{self._base}/guqin/leaderboard?craft_version=tang_v2026_04"
+        )
+        self.assertEqual(st_board, 200)
+        self.assertEqual(board_before["entry_count"], 2)
+
         st_ret, ret_body = _http_json(
             f"{self._base}/guqin/shards/retract",
             "POST",
@@ -144,12 +150,15 @@ class TestApiAndCli(unittest.TestCase):
                 "bench_id": "suzhou_east",
                 "craft_version": "tang_v2026_04",
                 "reason": "lacquer_humidity_drift",
-                "rollback_to_revision": 0,
             },
         )
         self.assertEqual(st_ret, 200)
         self.assertEqual(ret_body["retracted_batch_ids"], ["api_batch_ret"])
-        self.assertEqual(ret_body["rolled_back_to_revision"], 0)
+        self.assertEqual(ret_body["partially_filtered_batch_ids"], [])
+        self.assertGreaterEqual(ret_body["rebuilt_revision"], 0)
+
+        _, board_after = _http_json(f"{self._base}/guqin/leaderboard?craft_version=tang_v2026_04")
+        self.assertEqual(board_after["entry_count"], 0)
 
     def test_malformed_and_conflicting_requests_return_400_and_409(self) -> None:
         st_bad, _ = _http_json(f"{self._base}/guqin/strings/rank", "POST", {"batch_id": ""})

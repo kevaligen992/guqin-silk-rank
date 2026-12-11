@@ -21,7 +21,7 @@ PYTHONPATH=src python3 -m guqin_silk_rank demo
 # 运行 O(N) 吞吐、P95 延迟与 tracemalloc 峰值内存基准
 PYTHONPATH=src python3 -m guqin_silk_rank bench --instruments 600 --batch-size 16
 
-# 运行大偏移归约、工艺换版清零、幂等重放与乐观锁冲突演练
+# 运行大偏移归约、工艺换版清零、幂等重放与乐观锁冲突、版本冲突零孤儿回执以及故障琴床撤回确定性重建演练
 PYTHONPATH=src python3 -m guqin_silk_rank fault-replay
 
 # 启动纯标准库诊断与择配 HTTP 服务
@@ -37,16 +37,17 @@ PYTHONPATH=src python3 -m guqin_silk_rank serve --host 127.0.0.1 --port 18559 --
 3. `warp_shield`：基于 `config/cavity_bounds.json` 物理边界隔离面板开裂与拾音器加速度尖峰，同时保留百年老杉/古桐高共振长尾珍稀琴坯。
 4. `overtone_fold`：规范键排序配合 50 位精度 `Decimal` 锚点平移中心矩归约，实现跨琴床分片的可结合、可交换合并，抵御 `1e9 + delta` 大偏移抵消。
 5. `timbre_rank`：工艺代次锁定的丝弦音色精排模型，提供微批梯度累积、工艺换版强制清零、L2 梯度范数裁剪与确定性平分决胜排序。
-6. `luthier_store`：SQLite WAL 持久化账本，管理工艺版本表、批次幂等去重回执、乐观锁权重检查点与迟到琴床撤回回滚。
+6. `luthier_store`：SQLite WAL 持久化账本，管理工艺版本表、批次幂等去重回执、乐观锁权重检查点、可重放批次事件流与撤回感知精排榜单；故障琴床撤回按事件溯源确定性重建，保证权重/榜单与"从未收到故障琴床"一致且不抹掉后续合格数据。
 7. `acoustic_diff`：批前/批后精排一致性与分数残差对账、五态等价对拍验证器以及线性扩展基准。
 
 ## HTTP 诊断接口概览
 
 - `GET /healthz`：服务存活与 SQLite WAL 日志模式探针。
 - `GET /routes`：返回全部已注册接口清单。
-- `POST /guqin/strings/rank`：接入候选项批次并完成缩放、降权隔离、微批步进、账本落盘与精排返回。
+- `POST /guqin/strings/rank`：接入候选项批次并完成缩放、降权隔离、微批步进、单事务账本落盘与精排返回（版本冲突零残留）。
 - `GET /guqin/store`：查看工艺版本规则、最近批次幂等回执与各工艺最新检查点。
-- `POST /guqin/shards/retract`：撤回迟到或异常琴床分片并可选回滚权重修订号。
+- `GET /guqin/leaderboard`：查看撤回感知的精排榜单（仅含存活事件得分行，支持 `craft_version` 与 `limit` 查询参数）。
+- `POST /guqin/shards/retract`：撤回故障琴床分片，整批撤回与合批局部过滤后按存活事件确定性重建权重与榜单。
 - `POST /guqin/rules`：注册或更新丝弦择配工艺规则版本。
 
 详细设计与接口契约见 [docs/DESIGN.md](docs/DESIGN.md) 与 [docs/SPEC.md](docs/SPEC.md)。

@@ -7,21 +7,26 @@ import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
-from guqin_silk_rank.luthier_store.contracts import IdempotencyConflictError, OptimisticLockError
+from guqin_silk_rank.luthier_store.contracts import (
+    IdempotencyConflictError,
+    OptimisticLockError,
+    RetractedBatchReplayError,
+)
 from guqin_silk_rank.paulownia_in.contracts import WorkshopPayloadError
 from guqin_silk_rank.tension_norm.contracts import TensionScaleError
 from guqin_silk_rank.timbre_rank.contracts import CraftVersionConflictError
 
-from .pipeline import GuqinSilkPipeline, PipelineRunReport
+from .pipeline import DEFAULT_CRAFT_VERSION, GuqinSilkPipeline, PipelineRunReport
 
 ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and SQLite WAL ledger check"},
     {"method": "GET", "path": "/routes", "summary": "List available guqin ranking HTTP routes"},
     {"method": "POST", "path": "/guqin/strings/rank", "summary": "Ingest, fold, step, and rank silk-string candidates"},
     {"method": "GET", "path": "/guqin/store", "summary": "Inspect craft rules, receipts, and weight checkpoints"},
-    {"method": "POST", "path": "/guqin/shards/retract", "summary": "Retract late workshop bench shard and roll back revision"},
+    {"method": "GET", "path": "/guqin/leaderboard", "summary": "Inspect rebuilt, retraction-aware scored leaderboard"},
+    {"method": "POST", "path": "/guqin/shards/retract", "summary": "Retract faulty bench shard and rebuild weights/leaderboard"},
     {"method": "POST", "path": "/guqin/rules", "summary": "Register or update a silk-string craft rule version"},
 )
 
@@ -105,7 +110,8 @@ class GuqinRequestHandler(BaseHTTPRequestHandler):
         return parsed
 
     def do_GET(self) -> None:
-        path = urlparse(self.path).path
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path
         if path == "/healthz":
             with self.server.pipeline_lock:
                 mode = self.server.pipeline.store.journal_mode
@@ -126,13 +132,37 @@ class GuqinRequestHandler(BaseHTTPRequestHandler):
                         for r in snap.rules
                     ],
                     "recent_receipts": [
-                        {"batch_id": rc.batch_id, "craft_version": rc.craft_version, "bench_id": rc.bench_id, "status": rc.status, "record_count": rc.record_count, "active_weight": str(rc.active_weight), "fold_digest": rc.fold_digest, "checkpoint_revision": rc.checkpoint_revision}
+                        {"batch_id": rc.batch_id, "craft_version": rc.craft_version, "bench_id": rc.bench_id, "status": rc.status, "record_count": rc.record_count, "active_weight": str(rc.active_weight), "fold_digest": rc.fold_digest, "checkpoint_revision": rc.checkpoint_revision, "affected_bench_id": rc.affected_bench_id}
                         for rc in snap.recent_receipts
                     ],
                     "latest_checkpoints": {
                         ver: {"revision": ck.weights.revision, "fold_digest": ck.fold_digest, "weights": ck.weights.as_float_dict(), "bias": round(float(ck.weights.bias), 12), "clipped": ck.weights.clipped}
                         for ver, ck in snap.latest_checkpoints.items()
                     },
+                },
+            )
+            return
+        if path == "/guqin/leaderboard":
+            query = parse_qs(parsed_url.query)
+            craft_ver = (query.get("craft_version") or [DEFAULT_CRAFT_VERSION])[0]
+            limit_raw = query.get("limit")
+            limit = None if not limit_raw else int(limit_raw[0])
+            with self.server.pipeline_lock:
+                entries = self.server.pipeline.leaderboard(craft_ver, limit)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "craft_version": craft_ver,
+                    "entry_count": len(entries),
+                    "entries": [
+                        {
+                            "instrument_id": e.instrument_id, "string_slot": e.string_slot,
+                            "candidate_gauge_id": e.candidate_gauge_id, "bench_id": e.bench_id,
+                            "lacquer_epoch_ms": e.lacquer_epoch_ms, "score": str(e.score),
+                            "batch_id": e.batch_id, "rank_in_group": e.rank_in_group,
+                        }
+                        for e in entries
+                    ],
                 },
             )
             return
@@ -151,10 +181,22 @@ class GuqinRequestHandler(BaseHTTPRequestHandler):
                 bench_id, craft_ver = str(body.get("bench_id", "")).strip(), str(body.get("craft_version", "")).strip()
                 if not bench_id or not craft_ver:
                     raise ValueError("Fields 'bench_id' and 'craft_version' are required")
-                rb = None if body.get("rollback_to_revision") is None else int(body["rollback_to_revision"])
                 with self.server.pipeline_lock:
-                    res = self.server.pipeline.retract_bench(bench_id, craft_ver, str(body.get("reason", "late_bench_correction")).strip(), rb)
-                self._send_json(HTTPStatus.OK, {"bench_id": res.bench_id, "craft_version": res.craft_version, "retracted_batch_ids": list(res.retracted_batch_ids), "rolled_back_to_revision": res.rolled_back_to_revision, "reason": res.reason})
+                    res = self.server.pipeline.retract_bench(
+                        bench_id, craft_ver, str(body.get("reason", "faulty_bench_correction")).strip()
+                    )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "bench_id": res.bench_id,
+                        "craft_version": res.craft_version,
+                        "retracted_batch_ids": list(res.retracted_batch_ids),
+                        "partially_filtered_batch_ids": list(res.partially_filtered_batch_ids),
+                        "rebuilt_revision": res.rebuilt_revision,
+                        "replayed_event_count": res.replayed_event_count,
+                        "reason": res.reason,
+                    },
+                )
                 return
             if path == "/guqin/rules":
                 craft_ver, desc = str(body.get("craft_version", "")).strip(), str(body.get("description", "")).strip()
@@ -166,7 +208,7 @@ class GuqinRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.CREATED, {"craft_version": rule.craft_version, "description": rule.description, "bounds_version": rule.bounds_version, "active": rule.active, "created_at_ms": rule.created_at_ms})
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
-        except (IdempotencyConflictError, OptimisticLockError, CraftVersionConflictError) as exc:
+        except (IdempotencyConflictError, OptimisticLockError, CraftVersionConflictError, RetractedBatchReplayError) as exc:
             self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
         except (WorkshopPayloadError, TensionScaleError, ValueError, KeyError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
